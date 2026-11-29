@@ -2,11 +2,14 @@ const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 
 const PORT = 8082;
-const jobs = new Map();
+// Only the live child process handles are kept in memory. Job STATE lives on
+// disk under /tmp/hf-<id>, so any shim instance can answer /render/:id and
+// serve the finished file (the previous in-memory Map broke with >1 instance).
+const processes = new Map();
 
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -23,39 +26,167 @@ function readBody(req) {
   });
 }
 
-function startRender(html, resolution) {
+function jobDir(id) {
+  return path.join(os.tmpdir(), `hf-${id}`);
+}
+function statusFile(id) {
+  return path.join(jobDir(id), "status.json");
+}
+function writeStatus(id, status, error, extra = {}) {
+  let previous = {};
+  try {
+    previous = JSON.parse(fs.readFileSync(statusFile(id), "utf8"));
+  } catch (e) {}
+  fs.writeFileSync(
+    statusFile(id),
+    JSON.stringify({ ...previous, status, error: error || null, ...extra })
+  );
+}
+
+// Run a HyperFrames CLI command in a short-lived directory. Search and capture
+// are local/transient; they never write media to the app server permanently.
+function runCli(args, cwd, timeoutMs = 120000) {
+  const result = spawnSync("npx", ["hyperframes", ...args], {
+    cwd,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const output = `${result.stdout || ""}${result.stderr || ""}`.trim();
+  let jsonValue = null;
+  try {
+    jsonValue = JSON.parse(result.stdout || "null");
+  } catch (e) {}
+  return { ok: result.status === 0, status: result.status, output, json: jsonValue };
+}
+
+function listCaptureFiles(dir) {
+  const found = [];
+  function walk(current, prefix) {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (found.length >= 24) return;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full, rel);
+      else if (/\.(png|jpe?g|webp|svg|gif)$/i.test(entry.name)) {
+        found.push({
+          name: rel,
+          data: fs.readFileSync(full).toString("base64"),
+          bytes: fs.statSync(full).size,
+        });
+      }
+    }
+  }
+  if (fs.existsSync(dir)) walk(dir, "");
+  return found;
+}
+function readStatus(id) {
+  try {
+    return JSON.parse(fs.readFileSync(statusFile(id), "utf8"));
+  } catch (e) {
+    return null;
+  }
+}
+
+function safeName(name) {
+  const base = path.basename(String(name || "media"));
+  return base.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "media";
+}
+
+function startRender(html, resolution, media) {
   const id = crypto.randomUUID();
-  const dir = path.join(os.tmpdir(), `hf-${id}`);
+  const dir = jobDir(id);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "index.html"), html, "utf8");
+
+  // Write the submitted media bundle into the render project so the HTML can
+  // use relative src="media/<name>" paths the local browser can always load.
+  if (Array.isArray(media) && media.length) {
+    fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
+    for (const item of media.slice(0, 12)) {
+      const name = safeName(item && item.name);
+      const data = item && typeof item.data === "string" ? item.data : "";
+      if (!name || !data) continue;
+      try {
+        fs.writeFileSync(path.join(dir, "assets", name), Buffer.from(data, "base64"));
+      } catch (e) {
+        // Ignore a single bad asset; the render can still proceed.
+      }
+    }
+  }
+
   const outFile = path.join(dir, "output.mp4");
 
-  const job = { id, dir, outFile, status: "running", error: null, proc: null };
-  jobs.set(id, job);
+  // HyperFrames skill contract: `check --json` reports violations with Fix
+  // lines. Fail BEFORE spending a render on a composition the framework will
+  // not animate correctly.
+  const check = spawnSync("npx", ["hyperframes", "check", "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 90000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  const checkOutput = `${check.stdout || ""}${check.stderr || ""}`.trim();
+  let hasErrors = false;
+  let findings = checkOutput;
+  try {
+    const report = JSON.parse(check.stdout || "{}");
+    findings = report;
+    const issues = report.errors || report.issues || report.findings || report.violations;
+    hasErrors = Array.isArray(issues)
+      ? issues.some((issue) => issue && (issue.severity === "error" || issue.level === "error"))
+      : check.status !== 0;
+  } catch (e) {
+    hasErrors = check.status !== 0 && checkOutput.length > 0;
+  }
+  // Keep the FULL check envelope (errors, warnings, Fix lines) for the agent.
+  if (hasErrors) {
+    writeStatus(
+      id,
+      "failed",
+      `HyperFrames check failed: ${checkOutput.slice(0, 8000)}`,
+      { check: findings }
+    );
+    return id;
+  }
+  writeStatus(id, "pending", null, { check: findings });
 
+  writeStatus(id, "running", null);
   const args = ["render", "--output", outFile];
   if (resolution && ["portrait", "landscape", "square"].includes(String(resolution).toLowerCase())) {
     args.push("--resolution", String(resolution).toLowerCase());
   }
   const proc = spawn("hyperframes", args, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
-  job.proc = proc;
-  job.timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch (e) {} if (job.status === "running") { job.status = "failed"; job.error = "render timed out after 10 minutes"; } }, 600000);
   let stderr = "";
   proc.stdout.on("data", () => {});
   proc.stderr.on("data", (d) => { stderr += d.toString(); });
 
+  const timer = setTimeout(() => {
+    try { proc.kill("SIGKILL"); } catch (e) {}
+    writeStatus(id, "failed", "render timed out after 10 minutes");
+    processes.delete(id);
+  }, 600000);
+  processes.set(id, { proc, timer });
+
   proc.on("close", (code) => {
-    if (job.timer) { clearTimeout(job.timer); job.timer = null; }
+    const entry = processes.get(id);
+    if (entry && entry.timer) clearTimeout(entry.timer);
+    processes.delete(id);
     if (code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 0) {
-      job.status = "done";
+      // Visual review gate: annotated frame sheet + midpoint samples. The
+      // agent inspects these before publishing; a passing check is not enough.
+      const review = runCli(["snapshot", "--at", "1,3,6,10", "--json"], dir, 120000);
+      const reviewFiles = listCaptureFiles(path.join(dir, ".hyperframes"));
+      writeStatus(id, "done", null, {
+        review: { output: review.output.slice(0, 4000), files: reviewFiles },
+      });
     } else {
-      job.status = "failed";
-      job.error = stderr.trim().slice(-2000) || `hyperframes exited with code ${code}`;
+      writeStatus(id, "failed", stderr.trim().slice(-2000) || `hyperframes exited with code ${code}`);
     }
   });
   proc.on("error", (e) => {
-    job.status = "failed";
-    job.error = String(e);
+    writeStatus(id, "failed", String(e));
+    processes.delete(id);
   });
 
   return id;
@@ -69,6 +200,58 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { status: "ok" });
   }
 
+  // Local registry search. Nothing is sent; the agent must use a named block
+  // from these results instead of hand-authoring a known effect.
+  if (req.method === "POST" && pathname === "/catalog") {
+    try {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const args = ["catalog", "--json"];
+      if (body.query) args.push("--query", String(body.query).slice(0, 400));
+      if (["block", "component"].includes(body.type)) args.push("--type", body.type);
+      if (body.tag) args.push("--tag", String(body.tag).slice(0, 80));
+      const dir = path.join(os.tmpdir(), `hf-catalog-${crypto.randomUUID()}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const result = runCli(args, dir, 90000);
+      return json(res, result.ok ? 200 : 502, {
+        ok: result.ok,
+        query: body.query || null,
+        result: result.json,
+        output: result.output.slice(0, 12000),
+      });
+    } catch (e) {
+      return json(res, 400, { error: String(e) });
+    }
+  }
+
+  // Real site capture: transient headless crawl; files go back to the caller
+  // which uploads them to the cloud bucket. Nothing persists on this server.
+  if (req.method === "POST" && pathname === "/capture") {
+    try {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const url = String(body.url || "").trim();
+      if (!/^https?:\/\//i.test(url)) {
+        return json(res, 400, { error: "a http(s) url is required" });
+      }
+      const dir = path.join(os.tmpdir(), `hf-capture-${crypto.randomUUID()}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const result = runCli(
+        ["capture", url, "-o", path.join(dir, "capture"), "--json", "--skip-vision"],
+        dir,
+        180000
+      );
+      const files = listCaptureFiles(path.join(dir, "capture"));
+      return json(res, result.ok ? 200 : 502, {
+        ok: result.ok,
+        url,
+        result: result.json,
+        output: result.output.slice(0, 8000),
+        files,
+      });
+    } catch (e) {
+      return json(res, 400, { error: String(e) });
+    }
+  }
+
   if (req.method === "POST" && pathname === "/render") {
     try {
       const raw = await readBody(req);
@@ -77,7 +260,7 @@ const server = http.createServer(async (req, res) => {
       if (typeof html !== "string" || !html.trim()) {
         return json(res, 400, { error: "html is required" });
       }
-      const id = startRender(html, body.resolution);
+      const id = startRender(html, body.resolution, body.media);
       return json(res, 200, { job_id: id });
     } catch (e) {
       return json(res, 400, { error: String(e) });
@@ -88,23 +271,21 @@ const server = http.createServer(async (req, res) => {
   if (m) {
     const id = decodeURIComponent(m[1]);
     const isFile = pathname.endsWith("/file");
-    const job = jobs.get(id);
-    if (!job) return json(res, 404, { error: "unknown job" });
+    const state = readStatus(id);
+    if (!state) return json(res, 404, { error: "unknown job" });
 
     if (isFile) {
-      if (job.status !== "done" || !fs.existsSync(job.outFile)) {
+      const outFile = path.join(jobDir(id), "output.mp4");
+      if (state.status !== "done" || !fs.existsSync(outFile)) {
         return json(res, 409, { error: "render not ready" });
       }
-      const stat = fs.statSync(job.outFile);
-      res.writeHead(200, {
-        "Content-Type": "video/mp4",
-        "Content-Length": stat.size,
-      });
-      fs.createReadStream(job.outFile).pipe(res);
+      const stat = fs.statSync(outFile);
+      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": stat.size });
+      fs.createReadStream(outFile).pipe(res);
       return;
     }
 
-    return json(res, 200, { status: job.status, error: job.error });
+    return json(res, 200, state);
   }
 
   res.writeHead(404, { "Content-Type": "text/plain" });
