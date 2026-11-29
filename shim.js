@@ -223,6 +223,46 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Install a named registry item in a transient project and hand its files
+  // back to the caller. The agent pastes/adapts the snippet; no template here.
+  if (req.method === "POST" && pathname === "/add") {
+    try {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const name = String(body.name || "").trim();
+      if (!/^[A-Za-z0-9._-]{1,120}$/.test(name)) {
+        return json(res, 400, { error: "invalid registry item name" });
+      }
+      const dir = path.join(os.tmpdir(), `hf-add-${crypto.randomUUID()}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const result = runCli(["add", name, "--json", "--no-clipboard"], dir, 120000);
+      const files = [];
+      function walk(current, prefix) {
+        for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+          if (files.length >= 12) return;
+          const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+          const full = path.join(current, entry.name);
+          if (entry.isDirectory()) walk(full, rel);
+          else if (/\.(html|css|js|json)$/i.test(entry.name)) {
+            files.push({
+              name: rel,
+              text: fs.readFileSync(full, "utf8").slice(0, 12000),
+            });
+          }
+        }
+      }
+      walk(dir, "");
+      return json(res, result.ok ? 200 : 502, {
+        ok: result.ok,
+        name,
+        result: result.json,
+        output: result.output.slice(0, 6000),
+        files,
+      });
+    } catch (e) {
+      return json(res, 400, { error: String(e) });
+    }
+  }
+
   // Real site capture: transient headless crawl; files go back to the caller
   // which uploads them to the cloud bucket. Nothing persists on this server.
   if (req.method === "POST" && pathname === "/capture") {
