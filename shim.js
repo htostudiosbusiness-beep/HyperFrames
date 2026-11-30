@@ -68,13 +68,15 @@ function listCaptureFiles(dir) {
   // Prioritise individual screenshots, then the contact sheet, then real
   // assets, and only then the tiny inline SVGs.
   const rank = (rel) => {
-    if (rel.startsWith("screenshots/")) {
+    if (rel === "screenshots" || rel.startsWith("screenshots/")) {
       return rel.includes("contact-sheet") ? 1 : 0;
     }
-    if (rel.startsWith("assets/") && !rel.includes("/svgs/")) return 2;
-    if (rel.startsWith("assets/")) return 4;
+    if (rel === "assets" || rel.startsWith("assets/")) {
+      return rel.includes("/svgs") ? 4 : 2;
+    }
     return 3;
   };
+  const DATA_LIMIT = 8;
   function walk(current, prefix) {
     const entries = fs.readdirSync(current, { withFileTypes: true });
     entries.sort((a, b) => {
@@ -91,9 +93,13 @@ function listCaptureFiles(dir) {
         const size = fs.statSync(full).size;
         found.push({
           name: rel,
-          // Keep the response bounded; the render client uploads only the
-          // first useful files and skips entries without data.
-          data: size <= 3_000_000 ? fs.readFileSync(full).toString("base64") : "",
+          // The render client uploads the first 8 entries. Put base64 data on
+          // exactly those (screenshots sort first) so the response stays small
+          // and the agent gets the real hero/product images.
+          data:
+            found.length < DATA_LIMIT && size <= 3_000_000
+              ? fs.readFileSync(full).toString("base64")
+              : "",
           bytes: size,
         });
       }
