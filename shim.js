@@ -62,17 +62,39 @@ function runCli(args, cwd, timeoutMs = 120000) {
 
 function listCaptureFiles(dir) {
   const found = [];
+  // Capture writes assets/ and screenshots/ in filesystem order. Walking
+  // assets first used to exhaust the 24-file cap before any real page
+  // screenshot was reached, so the agent only saw icons and a contact sheet.
+  // Prioritise individual screenshots, then the contact sheet, then real
+  // assets, and only then the tiny inline SVGs.
+  const rank = (rel) => {
+    if (rel.startsWith("screenshots/")) {
+      return rel.includes("contact-sheet") ? 1 : 0;
+    }
+    if (rel.startsWith("assets/") && !rel.includes("/svgs/")) return 2;
+    if (rel.startsWith("assets/")) return 4;
+    return 3;
+  };
   function walk(current, prefix) {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+    const entries = fs.readdirSync(current, { withFileTypes: true });
+    entries.sort((a, b) => {
+      const ap = prefix ? `${prefix}/${a.name}` : a.name;
+      const bp = prefix ? `${prefix}/${b.name}` : b.name;
+      return rank(ap) - rank(bp) || ap.localeCompare(bp);
+    });
+    for (const entry of entries) {
       if (found.length >= 24) return;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) walk(full, rel);
       else if (/\.(png|jpe?g|webp|svg|gif)$/i.test(entry.name)) {
+        const size = fs.statSync(full).size;
         found.push({
           name: rel,
-          data: fs.readFileSync(full).toString("base64"),
-          bytes: fs.statSync(full).size,
+          // Keep the response bounded; the render client uploads only the
+          // first useful files and skips entries without data.
+          data: size <= 3_000_000 ? fs.readFileSync(full).toString("base64") : "",
+          bytes: size,
         });
       }
     }
@@ -80,6 +102,7 @@ function listCaptureFiles(dir) {
   if (fs.existsSync(dir)) walk(dir, "");
   return found;
 }
+
 function readStatus(id) {
   try {
     return JSON.parse(fs.readFileSync(statusFile(id), "utf8"));
