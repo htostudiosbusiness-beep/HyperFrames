@@ -60,6 +60,14 @@ function runCli(args, cwd, timeoutMs = 120000) {
   return { ok: result.status === 0, status: result.status, output, json: jsonValue };
 }
 
+function readJsonIfExists(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    return null;
+  }
+}
+
 function listCaptureFiles(dir) {
   const found = [];
   // Capture writes assets/ and screenshots/ in filesystem order. Walking
@@ -309,12 +317,28 @@ const server = http.createServer(async (req, res) => {
         180000
       );
       const files = listCaptureFiles(path.join(dir, "capture"));
+      // Compact brand tokens for the generation agent. colors/cssVariables are
+      // written by the capture CLI to extracted/tokens.json; fonts already
+      // come back in result.fontsDetailed.
+      const tokens = readJsonIfExists(
+        path.join(dir, "capture", "extracted", "tokens.json")
+      );
+      const brand = tokens
+        ? {
+            title: tokens.title || "",
+            description: tokens.description || "",
+            colors: Array.isArray(tokens.colors) ? tokens.colors.slice(0, 20) : [],
+            cssVariables: tokens.cssVariables || {},
+            fonts: Array.isArray(tokens.fonts) ? tokens.fonts.slice(0, 20) : [],
+          }
+        : null;
       return json(res, result.ok ? 200 : 502, {
         ok: result.ok,
         url,
         result: result.json,
         output: result.output.slice(0, 8000),
         files,
+        brand,
       });
     } catch (e) {
       return json(res, 400, { error: String(e) });
