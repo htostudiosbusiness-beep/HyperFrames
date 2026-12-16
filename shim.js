@@ -8,36 +8,14 @@ const crypto = require("node:crypto");
 // Shared object storage is REQUIRED for running more than one shim replica:
 // local /tmp is per-container, so another replica returns 404 for a job/output
 // written by this instance. Completed outputs and status.json are mirrored to
-// S3-compatible storage; any replica can poll status and stream the output.
-let s3 = null;
-let s3Bucket = null;
-let s3Prefix = "hyperframes-renders";
-let S3PutObjectCommand = null;
-let S3GetObjectCommand = null;
-try {
-  const awsS3 = require("@aws-sdk/client-s3");
-  S3PutObjectCommand = awsS3.PutObjectCommand;
-  S3GetObjectCommand = awsS3.GetObjectCommand;
-  const endpoint = process.env.HF_S3_ENDPOINT || process.env.S3_FALLBACK_ENDPOINT || "";
-  const region = process.env.HF_S3_REGION || process.env.S3_FALLBACK_REGION || "us-east-005";
-  const bucket = process.env.HF_S3_BUCKET || process.env.S3_FALLBACK_BUCKET || "";
-  const accessKeyId = process.env.HF_S3_ACCESS_KEY_ID || process.env.S3_FALLBACK_ACCESS_KEY_ID || "";
-  const secretAccessKey = process.env.HF_S3_SECRET_ACCESS_KEY || process.env.S3_FALLBACK_SECRET_ACCESS_KEY || "";
-  s3Prefix = process.env.HF_S3_PREFIX || "hyperframes-renders";
-  if (bucket && endpoint && accessKeyId && secretAccessKey) {
-    s3 = new awsS3.S3Client({
-      region,
-      endpoint,
-      forcePathStyle: true,
-      credentials: { accessKeyId, secretAccessKey },
-    });
-    s3Bucket = bucket;
-    console.log(`HyperFrames shared object storage enabled: ${bucket}/${s3Prefix}`);
-  } else {
-    console.warn("HyperFrames shared object storage is NOT configured; running this instance alone is required");
-  }
-} catch (e) {
-  console.warn(`HyperFrames S3 client unavailable: ${e}`);
+// provider-agnostic S3-compatible storage (B2, R2, AWS S3, or any custom
+// endpoint) via storage.js; any replica can poll status and stream the output.
+const { createStorageRouter } = require("./storage");
+const storage = createStorageRouter(process.env);
+if (storage.enabled) {
+  console.log(`HyperFrames shared object storage enabled: ${storage.describe()}`);
+} else {
+  console.warn("HyperFrames shared object storage is NOT configured; running this instance alone is required");
 }
 
 const PORT = 8082;
@@ -69,30 +47,7 @@ function statusFile(id) {
 }
 function objectKey(id, name) {
   const dir = String(id).replace(/[^A-Za-z0-9._-]/g, "_");
-  return `${s3Prefix}/${dir}/${name}`;
-}
-
-async function s3Put(key, body, contentType) {
-  if (!s3) return;
-  await s3.send(new S3PutObjectCommand({
-    Bucket: s3Bucket,
-    Key: key,
-    Body: body,
-    ContentType: contentType,
-  }));
-}
-
-async function s3GetJson(key) {
-  if (!s3) return null;
-  try {
-    const out = await s3.send(new S3GetObjectCommand({ Bucket: s3Bucket, Key: key }));
-    const bytes = await out.Body.transformToByteArray();
-    return JSON.parse(Buffer.from(bytes).toString("utf8"));
-  } catch (e) {
-    if (e && (e.name === "NoSuchKey" || e.$metadata?.httpStatusCode === 404)) return null;
-    console.warn(`S3 status fetch failed for ${key}: ${e}`);
-    return null;
-  }
+  return `${dir}/${name}`;
 }
 
 async function writeStatus(id, status, error, extra = {}) {
@@ -100,9 +55,13 @@ async function writeStatus(id, status, error, extra = {}) {
   try {
     previous = JSON.parse(fs.readFileSync(statusFile(id), "utf8"));
   } catch (e) {}
-  if (s3) {
-    const stored = await s3GetJson(objectKey(id, "status.json"));
-    if (stored) previous = { ...stored, ...previous };
+  if (storage.enabled) {
+    try {
+      const stored = await storage.readJson(objectKey(id, "status.json"));
+      if (stored) previous = { ...stored, ...previous };
+    } catch (e) {
+      // storage.js already logged the provider failure
+    }
   }
   const payload = {
     ...previous,
@@ -114,11 +73,15 @@ async function writeStatus(id, status, error, extra = {}) {
   try {
     fs.writeFileSync(statusFile(id), JSON.stringify(payload));
   } catch (e) {}
-  if (s3) {
+  if (storage.enabled) {
     try {
-      await s3Put(objectKey(id, "status.json"), Buffer.from(JSON.stringify(payload)), "application/json");
+      await storage.put(
+        objectKey(id, "status.json"),
+        Buffer.from(JSON.stringify(payload)),
+        "application/json"
+      );
     } catch (e) {
-      console.warn(`S3 status upload failed for ${id}: ${e}`);
+      console.warn(`shared storage status upload failed for ${id}: ${e}`);
     }
   }
   return payload;
@@ -199,9 +162,13 @@ function listCaptureFiles(dir) {
 }
 
 async function readStatus(id) {
-  if (s3) {
-    const stored = await s3GetJson(objectKey(id, "status.json"));
-    if (stored) return stored;
+  if (storage.enabled) {
+    try {
+      const stored = await storage.readJson(objectKey(id, "status.json"));
+      if (stored) return stored;
+    } catch (e) {
+      // storage.js already logged the provider failure
+    }
   }
   try {
     return JSON.parse(fs.readFileSync(statusFile(id), "utf8"));
@@ -296,8 +263,8 @@ async function startRender(html, resolution, media) {
     processes.delete(id);
     if (code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 0) {
       try {
-        if (s3) {
-          await s3Put(objectKey(id, "output.mp4"), fs.readFileSync(outFile), "video/mp4");
+        if (storage.enabled) {
+          await storage.put(objectKey(id, "output.mp4"), fs.readFileSync(outFile), "video/mp4");
         }
         // Visual review gate: annotated frame sheet + midpoint samples. The
         // agent inspects these before publishing; a passing check is not enough.
@@ -305,7 +272,7 @@ async function startRender(html, resolution, media) {
         const reviewFiles = listCaptureFiles(path.join(dir, ".hyperframes"));
         await writeStatus(id, "done", null, {
           review: { output: review.output.slice(0, 4000), files: reviewFiles },
-          storage: s3 ? "s3" : "local",
+          storage: storage.enabled ? storage.providerNames.join(",") : "local",
         });
       } catch (e) {
         await writeStatus(id, "failed", `output upload/status failed: ${e}`);
@@ -471,16 +438,18 @@ const server = http.createServer(async (req, res) => {
         fs.createReadStream(outFile).pipe(res);
         return;
       }
-      if (s3) {
+      if (storage.enabled) {
         try {
-          const obj = await s3.send(new S3GetObjectCommand({ Bucket: s3Bucket, Key: objectKey(id, "output.mp4") }));
-          const headers = { "Content-Type": "video/mp4" };
-          if (obj.ContentLength) headers["Content-Length"] = String(obj.ContentLength);
-          res.writeHead(200, headers);
-          obj.Body.pipe(res);
-          return;
+          const obj = await storage.getObject(objectKey(id, "output.mp4"));
+          if (obj) {
+            const headers = { "Content-Type": "video/mp4" };
+            if (obj.contentLength) headers["Content-Length"] = String(obj.contentLength);
+            res.writeHead(200, headers);
+            obj.body.pipe(res);
+            return;
+          }
         } catch (e) {
-          console.warn(`S3 output fetch failed for ${id}: ${e}`);
+          console.warn(`shared storage output fetch failed for ${id}: ${e}`);
           return json(res, 502, { error: "render output storage fetch failed" });
         }
       }
