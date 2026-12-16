@@ -327,10 +327,35 @@ function createStorageRouter(env = process.env, log = console) {
       return null;
     },
     async readJson(relativeKey) {
-      const object = await this.getObject(relativeKey);
-      if (!object) return null;
-      const bytes = await object.body.transformToByteArray();
-      return JSON.parse(Buffer.from(bytes).toString("utf8"));
+      if (!providers.length) return null;
+      const candidates = [];
+      for (const provider of activeProviders()) {
+        try {
+          const object = await provider.client.send(
+            new GetObjectCommand({
+              Bucket: provider.bucket,
+              Key: keyFor(provider, relativeKey),
+            })
+          );
+          markHealthy(provider);
+          const bytes = await object.Body.transformToByteArray();
+          const parsed = JSON.parse(Buffer.from(bytes).toString("utf8"));
+          const updatedAt = parsed && parsed.updatedAt ? Date.parse(parsed.updatedAt) : NaN;
+          candidates.push({
+            parsed,
+            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+          });
+        } catch (err) {
+          if (isMissingObjectError(err)) continue;
+          markFailed(provider, err);
+        }
+      }
+      if (!candidates.length) return null;
+      // After a mid-job provider failover, a recovered primary can still hold
+      // an older running status while the fallback holds the terminal one.
+      // Always return the newest status by updatedAt across all providers.
+      candidates.sort((a, b) => b.updatedAt - a.updatedAt);
+      return candidates[0].parsed;
     },
   };
 }
