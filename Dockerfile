@@ -19,6 +19,7 @@ ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV HYPERFRAMES_CHROME_PATH=/usr/bin/chromium
 
 WORKDIR /app
+RUN npm init -y && npm install --omit=dev @aws-sdk/client-s3
 COPY shim.js /app/shim.js
 
 EXPOSE 8082
