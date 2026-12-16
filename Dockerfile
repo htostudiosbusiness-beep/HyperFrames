@@ -20,7 +20,7 @@ ENV HYPERFRAMES_CHROME_PATH=/usr/bin/chromium
 
 WORKDIR /app
 RUN npm init -y && npm install --omit=dev @aws-sdk/client-s3
-COPY shim.js /app/shim.js
+COPY shim.js storage.js /app/
 
 EXPOSE 8082
 CMD ["node", "shim.js"]
