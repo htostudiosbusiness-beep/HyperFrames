@@ -5,6 +5,41 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 
+// Shared object storage is REQUIRED for running more than one shim replica:
+// local /tmp is per-container, so another replica returns 404 for a job/output
+// written by this instance. Completed outputs and status.json are mirrored to
+// S3-compatible storage; any replica can poll status and stream the output.
+let s3 = null;
+let s3Bucket = null;
+let s3Prefix = "hyperframes-renders";
+let S3PutObjectCommand = null;
+let S3GetObjectCommand = null;
+try {
+  const awsS3 = require("@aws-sdk/client-s3");
+  S3PutObjectCommand = awsS3.PutObjectCommand;
+  S3GetObjectCommand = awsS3.GetObjectCommand;
+  const endpoint = process.env.HF_S3_ENDPOINT || process.env.S3_FALLBACK_ENDPOINT || "";
+  const region = process.env.HF_S3_REGION || process.env.S3_FALLBACK_REGION || "us-east-005";
+  const bucket = process.env.HF_S3_BUCKET || process.env.S3_FALLBACK_BUCKET || "";
+  const accessKeyId = process.env.HF_S3_ACCESS_KEY_ID || process.env.S3_FALLBACK_ACCESS_KEY_ID || "";
+  const secretAccessKey = process.env.HF_S3_SECRET_ACCESS_KEY || process.env.S3_FALLBACK_SECRET_ACCESS_KEY || "";
+  s3Prefix = process.env.HF_S3_PREFIX || "hyperframes-renders";
+  if (bucket && endpoint && accessKeyId && secretAccessKey) {
+    s3 = new awsS3.S3Client({
+      region,
+      endpoint,
+      forcePathStyle: true,
+      credentials: { accessKeyId, secretAccessKey },
+    });
+    s3Bucket = bucket;
+    console.log(`HyperFrames shared object storage enabled: ${bucket}/${s3Prefix}`);
+  } else {
+    console.warn("HyperFrames shared object storage is NOT configured; running this instance alone is required");
+  }
+} catch (e) {
+  console.warn(`HyperFrames S3 client unavailable: ${e}`);
+}
+
 const PORT = 8082;
 // Only the live child process handles are kept in memory. Job STATE lives on
 // disk under /tmp/hf-<id>, so any shim instance can answer /render/:id and
@@ -32,15 +67,61 @@ function jobDir(id) {
 function statusFile(id) {
   return path.join(jobDir(id), "status.json");
 }
-function writeStatus(id, status, error, extra = {}) {
+function objectKey(id, name) {
+  const dir = String(id).replace(/[^A-Za-z0-9._-]/g, "_");
+  return `${s3Prefix}/${dir}/${name}`;
+}
+
+async function s3Put(key, body, contentType) {
+  if (!s3) return;
+  await s3.send(new S3PutObjectCommand({
+    Bucket: s3Bucket,
+    Key: key,
+    Body: body,
+    ContentType: contentType,
+  }));
+}
+
+async function s3GetJson(key) {
+  if (!s3) return null;
+  try {
+    const out = await s3.send(new S3GetObjectCommand({ Bucket: s3Bucket, Key: key }));
+    const bytes = await out.Body.transformToByteArray();
+    return JSON.parse(Buffer.from(bytes).toString("utf8"));
+  } catch (e) {
+    if (e && (e.name === "NoSuchKey" || e.$metadata?.httpStatusCode === 404)) return null;
+    console.warn(`S3 status fetch failed for ${key}: ${e}`);
+    return null;
+  }
+}
+
+async function writeStatus(id, status, error, extra = {}) {
   let previous = {};
   try {
     previous = JSON.parse(fs.readFileSync(statusFile(id), "utf8"));
   } catch (e) {}
-  fs.writeFileSync(
-    statusFile(id),
-    JSON.stringify({ ...previous, status, error: error || null, ...extra })
-  );
+  if (s3) {
+    const stored = await s3GetJson(objectKey(id, "status.json"));
+    if (stored) previous = { ...stored, ...previous };
+  }
+  const payload = {
+    ...previous,
+    status,
+    error: error || null,
+    updatedAt: new Date().toISOString(),
+    ...extra,
+  };
+  try {
+    fs.writeFileSync(statusFile(id), JSON.stringify(payload));
+  } catch (e) {}
+  if (s3) {
+    try {
+      await s3Put(objectKey(id, "status.json"), Buffer.from(JSON.stringify(payload)), "application/json");
+    } catch (e) {
+      console.warn(`S3 status upload failed for ${id}: ${e}`);
+    }
+  }
+  return payload;
 }
 
 // Run a HyperFrames CLI command in a short-lived directory. Search and capture
@@ -117,7 +198,11 @@ function listCaptureFiles(dir) {
   return found;
 }
 
-function readStatus(id) {
+async function readStatus(id) {
+  if (s3) {
+    const stored = await s3GetJson(objectKey(id, "status.json"));
+    if (stored) return stored;
+  }
   try {
     return JSON.parse(fs.readFileSync(statusFile(id), "utf8"));
   } catch (e) {
@@ -130,7 +215,7 @@ function safeName(name) {
   return base.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "media";
 }
 
-function startRender(html, resolution, media) {
+async function startRender(html, resolution, media) {
   const id = crypto.randomUUID();
   const dir = jobDir(id);
   fs.mkdirSync(dir, { recursive: true });
@@ -178,7 +263,7 @@ function startRender(html, resolution, media) {
   }
   // Keep the FULL check envelope (errors, warnings, Fix lines) for the agent.
   if (hasErrors) {
-    writeStatus(
+    await writeStatus(
       id,
       "failed",
       `HyperFrames check failed: ${checkOutput.slice(0, 8000)}`,
@@ -186,9 +271,9 @@ function startRender(html, resolution, media) {
     );
     return id;
   }
-  writeStatus(id, "pending", null, { check: findings });
+  await writeStatus(id, "pending", null, { check: findings });
 
-  writeStatus(id, "running", null);
+  await writeStatus(id, "running", null);
   const args = ["render", "--output", outFile];
   if (resolution && ["portrait", "landscape", "square"].includes(String(resolution).toLowerCase())) {
     args.push("--resolution", String(resolution).toLowerCase());
@@ -198,31 +283,39 @@ function startRender(html, resolution, media) {
   proc.stdout.on("data", () => {});
   proc.stderr.on("data", (d) => { stderr += d.toString(); });
 
-  const timer = setTimeout(() => {
+  const timer = setTimeout(async () => {
     try { proc.kill("SIGKILL"); } catch (e) {}
-    writeStatus(id, "failed", "render timed out after 10 minutes");
+    await writeStatus(id, "failed", "render timed out after 10 minutes");
     processes.delete(id);
   }, 600000);
   processes.set(id, { proc, timer });
 
-  proc.on("close", (code) => {
+  proc.on("close", async (code) => {
     const entry = processes.get(id);
     if (entry && entry.timer) clearTimeout(entry.timer);
     processes.delete(id);
     if (code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 0) {
-      // Visual review gate: annotated frame sheet + midpoint samples. The
-      // agent inspects these before publishing; a passing check is not enough.
-      const review = runCli(["snapshot", "--at", "1,3,6,10", "--json"], dir, 120000);
-      const reviewFiles = listCaptureFiles(path.join(dir, ".hyperframes"));
-      writeStatus(id, "done", null, {
-        review: { output: review.output.slice(0, 4000), files: reviewFiles },
-      });
+      try {
+        if (s3) {
+          await s3Put(objectKey(id, "output.mp4"), fs.readFileSync(outFile), "video/mp4");
+        }
+        // Visual review gate: annotated frame sheet + midpoint samples. The
+        // agent inspects these before publishing; a passing check is not enough.
+        const review = runCli(["snapshot", "--at", "1,3,6,10", "--json"], dir, 120000);
+        const reviewFiles = listCaptureFiles(path.join(dir, ".hyperframes"));
+        await writeStatus(id, "done", null, {
+          review: { output: review.output.slice(0, 4000), files: reviewFiles },
+          storage: s3 ? "s3" : "local",
+        });
+      } catch (e) {
+        await writeStatus(id, "failed", `output upload/status failed: ${e}`);
+      }
     } else {
-      writeStatus(id, "failed", stderr.trim().slice(-2000) || `hyperframes exited with code ${code}`);
+      await writeStatus(id, "failed", stderr.trim().slice(-2000) || `hyperframes exited with code ${code}`);
     }
   });
-  proc.on("error", (e) => {
-    writeStatus(id, "failed", String(e));
+  proc.on("error", async (e) => {
+    await writeStatus(id, "failed", String(e));
     processes.delete(id);
   });
 
@@ -353,7 +446,7 @@ const server = http.createServer(async (req, res) => {
       if (typeof html !== "string" || !html.trim()) {
         return json(res, 400, { error: "html is required" });
       }
-      const id = startRender(html, body.resolution, body.media);
+      const id = await startRender(html, body.resolution, body.media);
       return json(res, 200, { job_id: id });
     } catch (e) {
       return json(res, 400, { error: String(e) });
@@ -364,18 +457,34 @@ const server = http.createServer(async (req, res) => {
   if (m) {
     const id = decodeURIComponent(m[1]);
     const isFile = pathname.endsWith("/file");
-    const state = readStatus(id);
+    const state = await readStatus(id);
     if (!state) return json(res, 404, { error: "unknown job" });
 
     if (isFile) {
-      const outFile = path.join(jobDir(id), "output.mp4");
-      if (state.status !== "done" || !fs.existsSync(outFile)) {
+      if (state.status !== "done") {
         return json(res, 409, { error: "render not ready" });
       }
-      const stat = fs.statSync(outFile);
-      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": stat.size });
-      fs.createReadStream(outFile).pipe(res);
-      return;
+      const outFile = path.join(jobDir(id), "output.mp4");
+      if (fs.existsSync(outFile)) {
+        const stat = fs.statSync(outFile);
+        res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": stat.size });
+        fs.createReadStream(outFile).pipe(res);
+        return;
+      }
+      if (s3) {
+        try {
+          const obj = await s3.send(new S3GetObjectCommand({ Bucket: s3Bucket, Key: objectKey(id, "output.mp4") }));
+          const headers = { "Content-Type": "video/mp4" };
+          if (obj.ContentLength) headers["Content-Length"] = String(obj.ContentLength);
+          res.writeHead(200, headers);
+          obj.Body.pipe(res);
+          return;
+        } catch (e) {
+          console.warn(`S3 output fetch failed for ${id}: ${e}`);
+          return json(res, 502, { error: "render output storage fetch failed" });
+        }
+      }
+      return json(res, 404, { error: "render output not found" });
     }
 
     return json(res, 200, state);
