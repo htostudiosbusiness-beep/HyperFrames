@@ -2,7 +2,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn, spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 
 // Shared object storage is REQUIRED for running more than one shim replica:
@@ -87,21 +87,40 @@ async function writeStatus(id, status, error, extra = {}) {
   return payload;
 }
 
-// Run a HyperFrames CLI command in a short-lived directory. Search and capture
-// are local/transient; they never write media to the app server permanently.
+// Run a HyperFrames CLI command without blocking the Node event loop.
+// The old synchronous helper froze /health for 15-120s, causing Render to mark
+// the replica unhealthy, kill it mid-render, and emit server-failure alerts.
 function runCli(args, cwd, timeoutMs = 120000) {
-  const result = spawnSync("npx", ["hyperframes", ...args], {
-    cwd,
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
+  return new Promise((resolve) => {
+    const child = spawn("npx", ["hyperframes", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let done = false;
+    const finish = (status) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const output = `${stdout}${stderr}`.trim();
+      let jsonValue = null;
+      try { jsonValue = JSON.parse(stdout || "null"); } catch (e) {}
+      resolve({ ok: status === 0, status, output, stdout, stderr, json: jsonValue });
+    };
+    child.stdout.on("data", (d) => {
+      if (stdout.length < 16 * 1024 * 1024) stdout += d.toString();
+    });
+    child.stderr.on("data", (d) => {
+      if (stderr.length < 16 * 1024 * 1024) stderr += d.toString();
+    });
+    child.on("error", (err) => { stderr += String(err); finish(-1); });
+    child.on("close", (code) => finish(code));
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch (e) {}
+      finish(-1);
+    }, timeoutMs);
   });
-  const output = `${result.stdout || ""}${result.stderr || ""}`.trim();
-  let jsonValue = null;
-  try {
-    jsonValue = JSON.parse(result.stdout || "null");
-  } catch (e) {}
-  return { ok: result.status === 0, status: result.status, output, json: jsonValue };
 }
 
 function readJsonIfExists(file) {
@@ -209,17 +228,12 @@ async function startRender(html, resolution, media) {
   // HyperFrames skill contract: `check --json` reports violations with Fix
   // lines. Fail BEFORE spending a render on a composition the framework will
   // not animate correctly.
-  const check = spawnSync("npx", ["hyperframes", "check", "--json"], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 90000,
-    maxBuffer: 8 * 1024 * 1024,
-  });
-  const checkOutput = `${check.stdout || ""}${check.stderr || ""}`.trim();
+  const check = await runCli(["check", "--json"], dir, 90000);
+  const checkOutput = check.output;
   let hasErrors = false;
   let findings = checkOutput;
   try {
-    const report = JSON.parse(check.stdout || "{}");
+    const report = check.json || JSON.parse(check.stdout || "{}");
     findings = report;
     const issues = report.errors || report.issues || report.findings || report.violations;
     hasErrors = Array.isArray(issues)
@@ -264,11 +278,11 @@ async function startRender(html, resolution, media) {
     if (code === 0 && fs.existsSync(outFile) && fs.statSync(outFile).size > 0) {
       try {
         if (storage.enabled) {
-          await storage.put(objectKey(id, "output.mp4"), fs.readFileSync(outFile), "video/mp4");
+          await storage.put(objectKey(id, "output.mp4"), await fs.promises.readFile(outFile), "video/mp4");
         }
         // Visual review gate: annotated frame sheet + midpoint samples. The
         // agent inspects these before publishing; a passing check is not enough.
-        const review = runCli(["snapshot", "--at", "1,3,6,10", "--json"], dir, 120000);
+        const review = await runCli(["snapshot", "--at", "1,3,6,10", "--json"], dir, 120000);
         const reviewFiles = listCaptureFiles(path.join(dir, ".hyperframes"));
         await writeStatus(id, "done", null, {
           review: { output: review.output.slice(0, 4000), files: reviewFiles },
@@ -308,7 +322,7 @@ const server = http.createServer(async (req, res) => {
       if (body.tag) args.push("--tag", String(body.tag).slice(0, 80));
       const dir = path.join(os.tmpdir(), `hf-catalog-${crypto.randomUUID()}`);
       fs.mkdirSync(dir, { recursive: true });
-      const result = runCli(args, dir, 90000);
+      const result = await runCli(args, dir, 90000);
       return json(res, result.ok ? 200 : 502, {
         ok: result.ok,
         query: body.query || null,
@@ -331,7 +345,7 @@ const server = http.createServer(async (req, res) => {
       }
       const dir = path.join(os.tmpdir(), `hf-add-${crypto.randomUUID()}`);
       fs.mkdirSync(dir, { recursive: true });
-      const result = runCli(["add", name, "--json", "--no-clipboard"], dir, 120000);
+      const result = await runCli(["add", name, "--json", "--no-clipboard"], dir, 120000);
       const files = [];
       function walk(current, prefix) {
         for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
@@ -371,7 +385,7 @@ const server = http.createServer(async (req, res) => {
       }
       const dir = path.join(os.tmpdir(), `hf-capture-${crypto.randomUUID()}`);
       fs.mkdirSync(dir, { recursive: true });
-      const result = runCli(
+      const result = await runCli(
         ["capture", url, "-o", path.join(dir, "capture"), "--json", "--skip-vision"],
         dir,
         180000
