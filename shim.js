@@ -303,6 +303,46 @@ async function startRender(html, resolution, media) {
   return id;
 }
 
+// Motionmaxxing G5 page-chrome lint (DOM/geometry audit in headless Chromium).
+// Runs through the same Chromium shipped for HyperFrames; returns the structured
+// report so the Rust render gate can reject AI-slop slide-deck layouts.
+function runMotionLint(html) {
+  const id = crypto.randomUUID();
+  const dir = jobDir(`lint-${id}`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "index.html"), html, "utf8");
+  const script = path.join(__dirname, "tools", "motionmaxxing", "lint.mjs");
+  const env = {
+    ...process.env,
+    CHROME_PATH:
+      process.env.CHROME_PATH ||
+      process.env.HYPERFRAMES_CHROME_PATH ||
+      "/usr/bin/chromium",
+  };
+  const result = spawnSync(process.execPath, [script, "index.html", "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 180000,
+    maxBuffer: 16 * 1024 * 1024,
+    env,
+  });
+  let report = null;
+  try {
+    report = JSON.parse((result.stdout || "").trim());
+  } catch (e) {}
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (e) {}
+  return {
+    ok: result.status === 0 && report && report.gate === "PASS",
+    exit_code: result.status,
+    gate: report ? report.gate : "ERROR",
+    report,
+    stdout: (result.stdout || "").slice(-8000),
+    stderr: ((result.stderr || "") + (result.error ? `\n${result.error.message}` : "")).slice(-4000),
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const pathname = url.pathname;
@@ -414,6 +454,21 @@ const server = http.createServer(async (req, res) => {
         files,
         brand,
       });
+    } catch (e) {
+      return json(res, 400, { error: String(e) });
+    }
+  }
+
+  // Motionmaxxing G5 page-chrome lint for the Rust pre-render design gate.
+  if (req.method === "POST" && pathname === "/lint") {
+    try {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const html = body.html;
+      if (typeof html !== "string" || !html.trim()) {
+        return json(res, 400, { error: "html is required" });
+      }
+      const lint = runMotionLint(html);
+      return json(res, 200, { ok: true, lint });
     } catch (e) {
       return json(res, 400, { error: String(e) });
     }
