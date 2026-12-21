@@ -307,40 +307,62 @@ async function startRender(html, resolution, media) {
 // Runs through the same Chromium shipped for HyperFrames; returns the structured
 // report so the Rust render gate can reject AI-slop slide-deck layouts.
 function runMotionLint(html) {
-  const id = crypto.randomUUID();
-  const dir = jobDir(`lint-${id}`);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "index.html"), html, "utf8");
-  const script = path.join(__dirname, "tools", "motionmaxxing", "lint.mjs");
-  const env = {
-    ...process.env,
-    CHROME_PATH:
-      process.env.CHROME_PATH ||
-      process.env.HYPERFRAMES_CHROME_PATH ||
-      "/usr/bin/chromium",
-  };
-  const result = spawnSync(process.execPath, [script, "index.html", "--json"], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 180000,
-    maxBuffer: 16 * 1024 * 1024,
-    env,
+  return new Promise((resolve) => {
+    const id = crypto.randomUUID();
+    const dir = jobDir(`lint-${id}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "index.html"), html, "utf8");
+    const script = path.join(__dirname, "tools", "motionmaxxing", "lint.mjs");
+    const env = {
+      ...process.env,
+      CHROME_PATH:
+        process.env.CHROME_PATH ||
+        process.env.HYPERFRAMES_CHROME_PATH ||
+        "/usr/bin/chromium",
+    };
+    const proc = spawn(process.execPath, [script, "index.html", "--json"], {
+      cwd: dir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let done = false;
+    const finish = (code, extraError) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      let report = null;
+      try {
+        report = JSON.parse(stdout.trim());
+      } catch (e) {}
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch (e) {}
+      resolve({
+        ok: code === 0 && report && report.gate === "PASS",
+        exit_code: code,
+        gate: report ? report.gate : "ERROR",
+        report,
+        stdout: stdout.slice(-8000),
+        stderr: (stderr + (extraError ? `\n${extraError}` : "")).slice(-4000),
+      });
+    };
+    proc.stdout.on("data", (d) => {
+      stdout += d.toString();
+      if (stdout.length > 4_000_000) stdout = stdout.slice(-2_000_000);
+    });
+    proc.stderr.on("data", (d) => {
+      stderr += d.toString();
+      if (stderr.length > 500_000) stderr = stderr.slice(-250_000);
+    });
+    proc.on("error", (e) => finish(null, e.message));
+    proc.on("close", (code) => finish(code));
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch (e) {}
+      finish(null, "Motionmaxxing lint timed out after 180s");
+    }, 180000);
   });
-  let report = null;
-  try {
-    report = JSON.parse((result.stdout || "").trim());
-  } catch (e) {}
-  try {
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch (e) {}
-  return {
-    ok: result.status === 0 && report && report.gate === "PASS",
-    exit_code: result.status,
-    gate: report ? report.gate : "ERROR",
-    report,
-    stdout: (result.stdout || "").slice(-8000),
-    stderr: ((result.stderr || "") + (result.error ? `\n${result.error.message}` : "")).slice(-4000),
-  };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -467,7 +489,7 @@ const server = http.createServer(async (req, res) => {
       if (typeof html !== "string" || !html.trim()) {
         return json(res, 400, { error: "html is required" });
       }
-      const lint = runMotionLint(html);
+      const lint = await runMotionLint(html);
       return json(res, 200, { ok: true, lint });
     } catch (e) {
       return json(res, 400, { error: String(e) });
