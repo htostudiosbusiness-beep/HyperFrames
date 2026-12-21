@@ -98,7 +98,7 @@ export async function launchChrome({ args = [], width = 1920, height = 1080, hea
     '--disable-sync', '--hide-scrollbars', '--mute-audio', '--force-color-profile=srgb', '--disable-dev-shm-usage',
     '--autoplay-policy=no-user-gesture-required', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows', '--disable-features=Translate,MediaRouter,OptimizationHints',
-    '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--disable-popup-blocking', ...args, 'about:blank',
+    '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--disable-popup-blocking', '--no-sandbox', '--disable-setuid-sandbox', ...args, 'about:blank',
   ].filter(Boolean);
   const proc = spawn(exe, flags, { stdio: ['ignore', 'ignore', 'pipe'] });
   let dead = false, errTail = '';
